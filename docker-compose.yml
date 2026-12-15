@@ -1,0 +1,118 @@
+# Mini Smart Home Network — emulated with Docker
+#   docker compose up -d --build                 -> the 5 core devices + Smart Hub
+#   docker compose --profile iot up -d           -> add the IoT devices (camera, light, sensor, printer)
+name: smarthome
+
+x-node: &node
+  image: smarthome-node
+  cap_add: [NET_ADMIN, NET_RAW]
+  volumes: ["./app:/app"]
+  tty: true
+  stdin_open: true
+
+services:
+  router:
+    <<: *node
+    build: .
+    container_name: router
+    hostname: router
+    environment: [ROLE=router]
+    sysctls: [net.ipv4.ip_forward=1]
+    networks:
+      homelan: { ipv4_address: 192.168.1.1 }
+
+  home-server:
+    <<: *node
+    container_name: home-server
+    hostname: home-server
+    environment: [ROLE=wired, IS_SERVER=1, START=python3 -u /app/smart_hub.py]
+    ports: ["8080:8080"]            # Smart Home Control Center -> http://localhost:8080
+    depends_on: [router]
+    networks:
+      homelan: { ipv4_address: 192.168.1.10 }
+
+  pc1:
+    <<: *node
+    container_name: pc1
+    hostname: pc1
+    environment: [ROLE=wired, START=python3 -u /app/device_agent.py pc1 pc]
+    depends_on: [router]
+    networks:
+      homelan: { ipv4_address: 192.168.1.20 }
+
+  laptop:                            # User 1 laptop — Wi-Fi, DHCP
+    <<: *node
+    container_name: laptop
+    hostname: laptop
+    mac_address: "02:00:c0:a8:01:66"
+    environment: [ROLE=wireless, WIFI_DELAY=8ms, WIFI_JITTER=4ms, WIFI_LOSS=1%, START=python3 -u /app/device_agent.py laptop laptop]
+    depends_on: [router]
+    networks: [homelan]
+
+  smartphone:                        # User 2 smartphone — Wi-Fi, DHCP
+    <<: *node
+    container_name: smartphone
+    hostname: smartphone
+    mac_address: "02:00:c0:a8:01:65"
+    environment: [ROLE=wireless, WIFI_DELAY=12ms, WIFI_JITTER=6ms, WIFI_LOSS=2%, START=python3 -u /app/device_agent.py smartphone phone]
+    depends_on: [router]
+    networks: [homelan]
+
+  # The Home Server's link is a real 20 Mbit/s bottleneck (token bucket on its switch port)
+  server-link:
+    image: smarthome-node
+    container_name: server-link
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    volumes: ["./app:/app"]
+    environment: [ROLE=shaper, SERVER_LINK=20mbit]
+    depends_on: [home-server]
+
+  # ---------- secondary IoT devices (profile: iot) ----------
+  camera:
+    <<: *node
+    profiles: [iot]
+    container_name: camera
+    hostname: camera
+    mac_address: "02:00:c0:a8:01:6e"
+    environment: [ROLE=wireless, WIFI_DELAY=6ms, WIFI_JITTER=3ms, WIFI_LOSS=0.5%, START=python3 -u /app/device_agent.py camera camera]
+    networks: [homelan]
+
+  smart-light:
+    <<: *node
+    profiles: [iot]
+    container_name: smart-light
+    hostname: smart-light
+    mac_address: "02:00:c0:a8:01:6f"
+    environment: [ROLE=wireless, WIFI_DELAY=10ms, WIFI_JITTER=5ms, WIFI_LOSS=1%, START=python3 -u /app/device_agent.py smart-light light]
+    networks: [homelan]
+
+  sensor:
+    <<: *node
+    profiles: [iot]
+    container_name: sensor
+    hostname: sensor
+    mac_address: "02:00:c0:a8:01:70"
+    environment: [ROLE=wireless, WIFI_DELAY=15ms, WIFI_JITTER=8ms, WIFI_LOSS=2%, START=python3 -u /app/device_agent.py sensor sensor]
+    networks: [homelan]
+
+  printer:
+    <<: *node
+    profiles: [iot]
+    container_name: printer
+    hostname: printer
+    environment: [ROLE=wired, START=python3 -u /app/device_agent.py printer printer]
+    networks:
+      homelan: { ipv4_address: 192.168.1.40 }
+
+networks:
+  homelan:
+    name: homelan
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-home   # = the router's built-in switch; we sniff here
+    ipam:
+      config:
+        - subnet: 192.168.1.0/24
+          ip_range: 192.168.1.192/27            # Docker's own temp IPs, replaced by real DHCP
+          gateway: 192.168.1.254                # WAN/uplink side (outside the home LAN plan)
